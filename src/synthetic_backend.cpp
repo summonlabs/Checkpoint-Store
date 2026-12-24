@@ -17,7 +17,6 @@ SyntheticBackend::SyntheticBackend(StorageTierClass tier_class, StorageTierId ti
                                    StorageNodeId node_id, VolumeId volume_id,
                                    std::size_t capacity_bytes)
     : tier_class_(tier_class), capacity_bytes_(capacity_bytes) {
-    capabilities_.set(BackendCapability::kPersistent);
     capabilities_.set(BackendCapability::kRandomRead);
     capabilities_.set(BackendCapability::kRandomWrite);
     capabilities_.set(BackendCapability::kRangeRead);
@@ -56,7 +55,7 @@ TierMetadata SyntheticBackend::query_capacity() {
         (void)key;
         used += static_cast<std::uint64_t>(data.size());
     }
-    meta.free_bytes = (capacity_bytes_ == std::numeric_limits<std::size_t>::max())
+    meta.free_bytes = (capacity_bytes_ == std::numeric_limits<std::size_t>::max() || used > capacity_bytes_)
                           ? 0
                           : static_cast<std::uint64_t>(capacity_bytes_) - used;
     meta.latency_us = latency_us_;
@@ -74,51 +73,44 @@ void SyntheticBackend::put_temp(BackendKey key, ByteView data) {
     if (!validate_backend_key(key.value)) {
         throw_error(ErrorCode::kInvalidArgument, "invalid backend key");
     }
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!available_) {
         throw_error(ErrorCode::kBackendUnavailable, "synthetic backend unavailable");
     }
-    std::lock_guard<std::mutex> lock(mutex_);
     const std::string temp = "temp/" + key.value + "." + std::to_string(++serial_);
     temp_objects_[temp] = Bytes(data.begin(), data.end());
     staged_[key.value] = temp;
 }
 
 void SyntheticBackend::commit(BackendKey key) {
-    std::string temp;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = staged_.find(key.value);
-        if (it == staged_.end()) {
-            throw_error(ErrorCode::kTransaction, "commit called for unstaged key");
-        }
-        temp = it->second;
-    }
-    if (!available_) {
-        throw_error(ErrorCode::kBackendUnavailable, "synthetic backend unavailable");
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto t = temp_objects_.find(temp);
-    if (t == temp_objects_.end()) {
-        throw_error(ErrorCode::kTransaction, "staged temp missing");
-    }
-    objects_[key.value] = t->second;
-    temp_objects_.erase(t);
-    staged_.erase(key.value);
-    corrupt_.erase(key.value);
-    missing_.erase(key.value);
+    commit(key, key);
 }
 
 void SyntheticBackend::commit(BackendKey temp_key, BackendKey final_key) {
+    if (!validate_backend_key(final_key.value)) {
+        throw_error(ErrorCode::kInvalidArgument, "invalid backend key");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = staged_.find(temp_key.value);
+    if (it == staged_.end()) {
+        throw_error(ErrorCode::kTransaction, "commit called for unstaged key");
+    }
     if (!available_) {
         throw_error(ErrorCode::kBackendUnavailable, "synthetic backend unavailable");
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto t = temp_objects_.find(temp_key.value);
-    if (t == temp_objects_.end()) {
-        throw_error(ErrorCode::kTransaction, "staged temp missing");
+    Bytes data = std::move(temp_objects_[it->second]);
+    temp_objects_.erase(it->second);
+    staged_.erase(it);
+    std::uint64_t others = 0;
+    for (const auto& [key, held] : objects_) {
+        if (key != final_key.value) {
+            others += held.size();
+        }
     }
-    objects_[final_key.value] = t->second;
-    temp_objects_.erase(t);
+    if (others > capacity_bytes_ || data.size() > capacity_bytes_ - others) {
+        throw_error(ErrorCode::kCapacityExceeded, "synthetic backend is full");
+    }
+    objects_[final_key.value] = std::move(data);
     corrupt_.erase(final_key.value);
     missing_.erase(final_key.value);
 }
@@ -138,6 +130,15 @@ Bytes SyntheticBackend::read(BackendKey key) {
     if (it == objects_.end()) {
         throw_error(ErrorCode::kNotFound, "synthetic object not found");
     }
+    if (corrupt_.count(key.value)) {
+        Bytes damaged = it->second;  // damage shows in what is read, not only in verify().
+        if (damaged.empty()) {
+            damaged.push_back(Byte{0xFF});
+        } else {
+            damaged.front() ^= Byte{0xFF};
+        }
+        return damaged;
+    }
     return it->second;
 }
 
@@ -151,6 +152,11 @@ bool SyntheticBackend::exists(BackendKey key) {
 
 bool SyntheticBackend::remove(BackendKey key) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!available_) {
+        return false;
+    }
+    corrupt_.erase(key.value);
+    missing_.erase(key.value);
     return objects_.erase(key.value) != 0;
 }
 
@@ -193,8 +199,10 @@ IntegrityState SyntheticBackend::verify(BackendKey key, const crypto::Sha256Dige
     return crypto::equal(digest, expected) ? IntegrityState::kVerified : IntegrityState::kCorrupt;
 }
 
-bool SyntheticBackend::health() { return available_; }
-
+bool SyntheticBackend::health() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return available_;
+}
 void SyntheticBackend::close() {
     std::lock_guard<std::mutex> lock(mutex_);
     objects_.clear();
@@ -204,8 +212,14 @@ void SyntheticBackend::close() {
     missing_.clear();
 }
 
-void SyntheticBackend::set_capacity(std::size_t capacity_bytes) { capacity_bytes_ = capacity_bytes; }
-void SyntheticBackend::set_available(bool available) { available_ = available; }
+void SyntheticBackend::set_capacity(std::size_t capacity_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    capacity_bytes_ = capacity_bytes;
+}
+void SyntheticBackend::set_available(bool available) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    available_ = available;
+}
 void SyntheticBackend::set_corrupt(BackendKey key) {
     std::lock_guard<std::mutex> lock(mutex_);
     corrupt_[key.value] = true;
@@ -214,6 +228,8 @@ void SyntheticBackend::set_missing(BackendKey key) {
     std::lock_guard<std::mutex> lock(mutex_);
     missing_[key.value] = true;
 }
-void SyntheticBackend::set_latency_us(std::uint64_t latency_us) { latency_us_ = latency_us; }
-
+void SyntheticBackend::set_latency_us(std::uint64_t latency_us) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    latency_us_ = latency_us;
+}
 }  // namespace checkpointstore

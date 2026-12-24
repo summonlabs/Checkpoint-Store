@@ -160,8 +160,8 @@ public:
     // ------------------------------------------------------------------
     // Authority / explanation helpers
     // ------------------------------------------------------------------
-    [[nodiscard]] WorkerBootId boot_id() const noexcept { return options_.boot_id; }
-    [[nodiscard]] CoordinatorEpoch coordinator_epoch() const noexcept { return coordinator_epoch_; }
+    [[nodiscard]] WorkerBootId boot_id() const noexcept;
+    [[nodiscard]] CoordinatorEpoch coordinator_epoch() const noexcept;
     void set_coordinator_epoch(CoordinatorEpoch epoch) noexcept;
     [[nodiscard]] const DedupTable& dedup_table() const noexcept { return dedup_; }
     [[nodiscard]] std::string explain_integrity(CheckpointId id) const;
@@ -171,8 +171,9 @@ public:
 private:
     std::unique_ptr<Impl> impl_;
     std::vector<CheckpointId> gc_eligible_checkpoints_unlocked() const;
-    std::uint64_t gc_eligible_count_unlocked() const;
-
+    // These require the store mutex to be held.
+    void recount_unlocked();
+    void plan_gc_unlocked();
     StoreOptions options_;
     CoordinatorEpoch coordinator_epoch_{1};
     DedupTable dedup_;

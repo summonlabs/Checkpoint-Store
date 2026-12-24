@@ -33,7 +33,13 @@ public:
         store_->register_backend(StorageBackendId(1),
                                  std::make_shared<LocalBackend>(data_root_ / "store", StorageBackendId(1)));
         if (std::filesystem::exists(state_path)) {
+            // A new incarnation: whatever the previous one handed out is stale,
+            // also after the next restart.
             store_->load_state();
+            store_->reset_authority();
+            epoch_ = store_->coordinator_epoch().next().value();
+            store_->set_coordinator_epoch(CoordinatorEpoch(epoch_));
+            store_->save_state();
         }
     }
 
@@ -52,7 +58,7 @@ public:
     // fencing): a stale epoch can never publish a fresh restored result.
     bool restore_authority_ok(const proto_ops::AuthorityEnvelope& a) {
         if (a.epoch != epoch_) { ++stale_rejections_; return false; }
-        if (roster_.count(a.boot) == 0) { ++stale_rejections_; return false; }
+        if (roster_.count(a.boot) == 0 || revoked_.count(a.boot) != 0) { ++stale_rejections_; return false; }
         return true;
     }
 
@@ -62,6 +68,9 @@ public:
         // registering again.
         if (active_boot_ != 0) revoked_.insert(active_boot_);
         active_boot_ = 0;
+        roster_.clear();  // every worker has to learn the new epoch by registering.
+        store_->set_coordinator_epoch(CoordinatorEpoch(epoch_));
+        store_->save_state();
         std::cout << "EVIDENCE: epoch advanced to " << epoch_ << "; prior authority revoked\n";
         ++stale_rejections_;
     }
@@ -72,7 +81,7 @@ public:
                 case MessageKind::kRegisterBackend: {
                     auto [boot, root] = proto_ops::decode_register(payload);
                     registered_.push_back(boot);
-                    roster_.insert(boot);
+                    if (revoked_.count(boot) == 0) roster_.insert(boot);
                     if (active_boot_ == 0 && revoked_.count(boot) == 0) {
                         active_boot_ = boot;
                         store_->set_authority_boot(WorkerBootId(boot));
@@ -94,6 +103,9 @@ public:
                         std::cout << "EVIDENCE: STALE publish rejected boot=" << req.auth.boot
                                   << " epoch=" << req.auth.epoch << " gen=" << req.auth.generation << "\n";
                         throw_error(ErrorCode::kStaleAuthority, "stale publish authority");
+                    }
+                    if (req.size > kMaxPublishBytes) {
+                        throw_error(ErrorCode::kInvalidArgument, "requested checkpoint is too large");
                     }
                     Bytes data(static_cast<std::size_t>(req.size));
                     for (auto& b : data) b = Byte(req.fill);
@@ -150,9 +162,13 @@ public:
                     return proto_ops::encode_u64(res.reclaimed_blobs.size());
                 }
                 case MessageKind::kRetain: {
-                    auto [fam, latest] = proto_ops::decode_retain(payload);
+                    const auto [auth, fam, latest] = proto_ops::decode_retain(payload);
+                    if (!publish_authority_ok(auth)) {
+                        std::cout << "EVIDENCE: STALE retain rejected boot=" << auth.boot << " epoch=" << auth.epoch << "\n";
+                        throw_error(ErrorCode::kStaleAuthority, "stale retain authority");
+                    }
                     RetentionPolicy pol;
-                    pol.id = RetentionPolicyId(1);
+                    pol.id = RetentionPolicyId(fam);  // one policy for each family.
                     pol.family_id = CheckpointFamilyId(fam);
                     pol.retention_class = RetentionClass::kKeepLatestN;
                     pol.latest_n = latest;
@@ -183,6 +199,7 @@ private:
     std::unique_ptr<CheckpointStore> store_;
     std::uint64_t active_boot_ = 0;
     static constexpr std::uint64_t coordinator_boot_ = 0xEEEE;
+    static constexpr std::uint64_t kMaxPublishBytes = 1ull << 30;
     std::uint64_t epoch_ = 1;
     std::uint64_t stale_rejections_ = 0;
     std::vector<std::uint64_t> registered_;
@@ -211,71 +228,93 @@ bool send_all(SOCKET s, const std::uint8_t* buf, int len) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    std::uint16_t port = 33123;
-    std::filesystem::path root = std::filesystem::temp_directory_path() / "cps_coordinator";
-    std::uint64_t chunk = 64 * 1024;
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--port" && i + 1 < argc) port = (std::uint16_t)std::stoi(argv[++i]);
-        else if (a == "--root" && i + 1 < argc) root = argv[++i];
-        else if (a == "--chunk-size" && i + 1 < argc) chunk = std::stoull(argv[++i]);
-    }
-    std::filesystem::create_directories(root);
+namespace {
 
+// One request, one answer: whatever is wrong with a request is told to its
+// sender and leaves the coordinator running.
+Bytes answer(Coordinator& coord, ByteView full) {
+    ErrorCode code = ErrorCode::kInternal;
+    std::string why;
+    try {
+        const auto frame = protocol::decode_frame(full);
+        const auto reply = coord.dispatch(frame.kind, ByteView(frame.payload.data(), frame.payload.size()));
+        return protocol::encode_frame(protocol::MessageKind::kAck, ByteView(reply.data(), reply.size()));
+    } catch (const CheckpointStoreError& e) {
+        code = e.code();
+        why = e.what();
+    } catch (const std::exception& e) {
+        why = e.what();
+    }
+    std::cout << "EVIDENCE: request error code=" << to_string(code) << " msg=" << why << "\n";
+    const auto nack = proto_ops::encode_nack(code, why);
+    return protocol::encode_frame(protocol::MessageKind::kNack, ByteView(nack.data(), nack.size()));
+}
+
+int serve(std::uint16_t port, const std::filesystem::path& root, std::uint64_t chunk) {
+    std::filesystem::create_directories(root);
     WSADATA ws;
-    WSAStartup(MAKEWORD(2, 2), &ws);
+    if (WSAStartup(MAKEWORD(2, 2), &ws) != 0) { std::cerr << "WSAStartup failed\n"; return 1; }
     SOCKET listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd == INVALID_SOCKET) { std::cerr << "socket failed\n"; return 1; }
+    const int on = 1;  // no other process may take the port over.
+    setsockopt(listen_fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&on), sizeof(on));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
+    int addr_len = sizeof(addr);
+    if (bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR || listen(listen_fd, 8) == SOCKET_ERROR ||
+        getsockname(listen_fd, (sockaddr*)&addr, &addr_len) == SOCKET_ERROR) {
         std::cerr << "bind failed " << WSAGetLastError() << "\n"; return 1;
     }
-    listen(listen_fd, 8);
-    std::cout << "EVIDENCE: coordinator listening on 127.0.0.1:" << port << " root=" << root.string() << "\n";
+    std::cout << "EVIDENCE: coordinator listening on 127.0.0.1:" << ntohs(addr.sin_port) << " root=" << root.string() << "\n";
 
     Coordinator coord(root, chunk);
-    bool running = true;
-    std::cout << "READY\n";
-    while (running) {
+    std::cout << "READY\n" << std::flush;
+    for (;;) {
         SOCKET conn = accept(listen_fd, nullptr, nullptr);
         if (conn == INVALID_SOCKET) break;
         // Serve this connection until it closes.
-        std::vector<std::uint8_t> buf;
-        bool open = true;
-        while (open) {
-            std::uint8_t hdr[11];
-            if (!read_exact(conn, hdr, 11)) { open = false; break; }
-            buf.assign(hdr, hdr + 11);
+        for (;;) {
             // Required total: magic(4) version(2) kind(1) length(4) + payload + crc(4).
-            std::uint32_t len = (std::uint32_t)((std::uint8_t)buf[7] | ((std::uint8_t)buf[8] << 8) |
-                                               ((std::uint8_t)buf[9] << 16) | ((std::uint8_t)buf[10] << 24));
-            if (len > protocol::kMaxPayloadBytes) { open = false; break; }
-            std::vector<std::uint8_t> rest(len + 4);
-            if (!read_exact(conn, rest.data(), (int)rest.size())) { open = false; break; }
-            Bytes full(reinterpret_cast<const Byte*>(buf.data()), reinterpret_cast<const Byte*>(buf.data()) + buf.size());
-            full.insert(full.end(), reinterpret_cast<const Byte*>(rest.data()), reinterpret_cast<const Byte*>(rest.data()) + rest.size());
-            auto frame = protocol::decode_frame(ByteView(full.data(), full.size()));
-            Bytes out;
-            try {
-                auto reply = coord.dispatch(frame.kind, ByteView(frame.payload.data(), frame.payload.size()));
-                out = protocol::encode_frame(protocol::MessageKind::kAck, ByteView(reply.data(), reply.size()));
-            } catch (const CheckpointStoreError& e) {
-                std::cout << "EVIDENCE: request error code=" << to_string(e.code()) << " msg=" << e.what() << "\\n";
-                auto nack = proto_ops::encode_nack(e.code(), e.what());
-                out = protocol::encode_frame(protocol::MessageKind::kNack, ByteView(nack.data(), nack.size()));
-            }
-            if (!send_all(conn, reinterpret_cast<const std::uint8_t*>(out.data()), (int)out.size())) {
-                open = false;
-            }
+            std::vector<std::uint8_t> buf(11);
+            if (!read_exact(conn, buf.data(), 11)) break;
+            const std::uint32_t len = (std::uint32_t)buf[7] | ((std::uint32_t)buf[8] << 8) |
+                                      ((std::uint32_t)buf[9] << 16) | ((std::uint32_t)buf[10] << 24);
+            if (len > protocol::kMaxPayloadBytes) break;
+            buf.resize(11 + std::size_t{len} + 4);
+            if (!read_exact(conn, buf.data() + 11, (int)(len + 4))) break;
+            const Bytes out = answer(coord, ByteView(reinterpret_cast<const Byte*>(buf.data()), buf.size()));
+            if (!send_all(conn, reinterpret_cast<const std::uint8_t*>(out.data()), (int)out.size())) break;
         }
         closesocket(conn);
-        std::cout << "EVIDENCE: worker connection closed\n";
+        std::cout << "EVIDENCE: worker connection closed\n" << std::flush;
     }
     closesocket(listen_fd);
     WSACleanup();
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::uint64_t port = 33123;
+    std::filesystem::path root = std::filesystem::temp_directory_path() / "cps_coordinator";
+    std::uint64_t chunk = 64 * 1024;
+    try {
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (i + 1 >= argc) throw_error(ErrorCode::kInvalidArgument, "missing value for " + a);
+            const std::string v = argv[++i];
+            if (a == "--port") port = proto_ops::parse_number(v);
+            else if (a == "--root") root = v;
+            else if (a == "--chunk-size") chunk = proto_ops::parse_number(v);
+            else throw_error(ErrorCode::kInvalidArgument, "unknown option " + a);
+        }
+        if (port > 65535) throw_error(ErrorCode::kInvalidArgument, "port out of range");
+        return serve(static_cast<std::uint16_t>(port), root, chunk);
+    } catch (const std::exception& e) {
+        std::cerr << "coordinator: " << e.what() << "\n";
+        return 1;
+    }
 }

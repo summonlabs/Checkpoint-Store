@@ -91,8 +91,13 @@ std::uint64_t BinReader::u64() {
 
 std::int64_t BinReader::i64() { return static_cast<std::int64_t>(u64()); }
 
-bool BinReader::boolean() { return u8() != 0; }
-
+bool BinReader::boolean() {
+    const std::uint8_t v = u8();
+    if (v > 1) {
+        throw_error(ErrorCode::kMalformed, "boolean is neither 0 nor 1");
+    }
+    return v == 1;
+}
 ByteView BinReader::bytes() {
     const auto n = static_cast<std::size_t>(u64());
     require(n);

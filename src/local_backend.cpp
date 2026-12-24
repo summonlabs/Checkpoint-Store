@@ -3,40 +3,15 @@
 #include <checkpointstore/base/error.hpp>
 #include <checkpointstore/crypto/hash.hpp>
 
+#include "persistence.hpp"
+
 #include <algorithm>
-#include <chrono>
-#include <cstdio>
 #include <fstream>
 #include <system_error>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 namespace checkpointstore {
 
 namespace {
-
-// Fsync a file handle to ensure committed content is durable where supported.
-void fsync_path(const std::filesystem::path& p) {
-#ifdef _WIN32
-    HANDLE h = ::CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                             FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        ::FlushFileBuffers(h);
-        ::CloseHandle(h);
-    }
-#else
-    (void)p;
-#endif
-}
 
 std::string flatten_key(std::string_view key) {
     std::string out;
@@ -55,13 +30,15 @@ LocalBackend::LocalBackend(std::filesystem::path root, StorageBackendId id) : ro
     }
     std::error_code ec;
     std::filesystem::create_directories(root_, ec);
-    if (ec && !std::filesystem::exists(root_)) {
+    if (!std::filesystem::is_directory(root_, ec)) {
         throw_error(ErrorCode::kIo, "cannot create local backend root");
     }
     for (const char* sub : {"blobs", "temp", "quarantine", "manifests", "metadata"}) {
         std::filesystem::create_directories(root_ / sub, ec);
+        if (!std::filesystem::is_directory(root_ / sub, ec)) {
+            throw_error(ErrorCode::kIo, "cannot create a directory of the local backend");
+        }
     }
-
     capabilities_.set(BackendCapability::kPersistent);
     capabilities_.set(BackendCapability::kAtomicRename);
     capabilities_.set(BackendCapability::kFsync);
@@ -125,67 +102,48 @@ std::filesystem::path LocalBackend::temp_path(BackendKey key) {
     }
     const std::uint64_t seq = ++seq_;
     return root_ / "temp" /
-           (flatten_key(key.value) + "_" + std::to_string(seq) + ".tmp");
+           (flatten_key(key.value) + "_" + std::to_string(detail::process_number()) + "-" +
+            std::to_string(seq) + ".tmp");
 }
 
 void LocalBackend::put_temp(BackendKey key, ByteView data) {
-    const auto final_path = physical_path(key);
     const auto tmp_path = temp_path(key);
+    detail::write_durable_file(tmp_path, data);
+    std::string replaced;
     {
-        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            throw_error(ErrorCode::kIo, "cannot open temp for write");
-        }
-        out.write(reinterpret_cast<const char*>(data.data()),
-                  static_cast<std::streamsize>(data.size()));
-        out.flush();
-        if (!out.good()) {
-            throw_error(ErrorCode::kIo, "temp write failed");
-        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::string& staged = staged_[key.value];
+        replaced = staged;
+        staged = tmp_path.string();
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    staged_[key.value] = tmp_path.string();
-    (void)final_path;
+    if (!replaced.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(replaced, ec);  // staged earlier and never committed.
+    }
 }
 
 void LocalBackend::commit(BackendKey key) {
+    commit(key, key);
+}
+
+void LocalBackend::commit(BackendKey temp_key, BackendKey final_key) {
+    const auto final_path = physical_path(final_key);
     std::string tmp;
     {
+        // Taken out of staging first, so no other commit uses the same file.
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = staged_.find(key.value);
+        const auto it = staged_.find(temp_key.value);
         if (it == staged_.end()) {
             throw_error(ErrorCode::kTransaction, "commit called for unstaged key");
         }
         tmp = it->second;
+        staged_.erase(it);
     }
-    const auto final_path = physical_path(key);
     std::error_code ec;
-    if (std::filesystem::exists(final_path, ec)) {
-        std::filesystem::remove(final_path, ec);
-    }
     std::filesystem::create_directories(final_path.parent_path(), ec);
-    std::filesystem::rename(tmp, final_path, ec);
-    if (ec) {
-        throw_error(ErrorCode::kIo, "commit rename failed");
-    }
-    fsync_path(final_path);
-    std::lock_guard<std::mutex> lock(mutex_);
-    staged_.erase(key.value);
-}
-
-void LocalBackend::commit(BackendKey temp_key, BackendKey final_key) {
-    const auto tmp_path = physical_path(temp_key);
-    const auto final_path = physical_path(final_key);
-    std::error_code ec;
-    if (std::filesystem::exists(final_path, ec)) {
-        std::filesystem::remove(final_path, ec);
-    }
-    std::filesystem::create_directories(final_path.parent_path(), ec);
-    std::filesystem::rename(tmp_path, final_path, ec);
-    if (ec) {
-        throw_error(ErrorCode::kIo, "commit rename failed");
-    }
-    fsync_path(final_path);
+    // The content reached the device while it was staged. The object that was
+    // there before stays until the new one takes its place.
+    detail::replace_file(tmp, final_path);
 }
 
 Bytes LocalBackend::read(BackendKey key) {
@@ -201,6 +159,9 @@ Bytes LocalBackend::read(BackendKey key) {
         data.resize(static_cast<std::size_t>(size));
         in.seekg(0, std::ios::beg);
         in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(size));
+    }
+    if (size < 0 || !in) {
+        throw_error(ErrorCode::kIo, "backend object could not be read");
     }
     return data;
 }
@@ -256,7 +217,7 @@ IntegrityState LocalBackend::verify(BackendKey key, const crypto::Sha256Digest& 
     }
     std::ifstream in(p, std::ios::binary);
     if (!in) {
-        return IntegrityState::kMissing;
+        return IntegrityState::kUnknown;  // it is there, but nobody could look.
     }
     crypto::Sha256Hasher hasher;
     std::array<std::byte, 1 << 16> buf{};
@@ -266,6 +227,9 @@ IntegrityState LocalBackend::verify(BackendKey key, const crypto::Sha256Digest& 
         if (got > 0) {
             hasher.update(ByteView(buf.data(), static_cast<std::size_t>(got)));
         }
+    }
+    if (in.bad()) {
+        return IntegrityState::kUnknown;
     }
     auto digest = hasher.final();
     return crypto::equal(digest, expected) ? IntegrityState::kVerified : IntegrityState::kCorrupt;

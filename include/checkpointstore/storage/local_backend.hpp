@@ -50,7 +50,7 @@ private:
     std::filesystem::path root_;
     BackendDescriptor descriptor_;
     BackendCapabilities capabilities_;
-    std::uint64_t seq_ = 0;
+    std::atomic<std::uint64_t> seq_{0};
     mutable std::mutex mutex_;
     std::unordered_map<std::string, std::string> staged_;  // final key -> temp abs path
 };

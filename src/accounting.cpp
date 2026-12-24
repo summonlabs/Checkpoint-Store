@@ -14,12 +14,13 @@ AccountingSnapshot CheckpointStore::accounting() const {
 DedupAccounting CheckpointStore::dedup_accounting() const {
     std::lock_guard<std::mutex> lock(impl_->mutex_);
     DedupAccounting a;
-    // Logical bytes are the sum of committed checkpoint logical sizes.
+    // Logical bytes are the sum over the checkpoints whose blobs are still held;
+    // a retired one holds them until it is swept.
     std::uint64_t logical = 0;
     for (const auto& [id, rec] : impl_->checkpoints) {
         (void)id;
-        if (rec.lifecycle == CheckpointLifecycle::kCommitted) {
-            logical += rec.descriptor.logical_size;
+        if (rec.lifecycle != CheckpointLifecycle::kDeleted) {
+            logical += rec.manifest.logical_size;
         }
     }
     const std::uint64_t unique = dedup_.unique_physical_bytes();
@@ -45,8 +46,8 @@ CapacityReport CheckpointStore::capacity_report() const {
     rep.logical_bytes = 0;
     for (const auto& [id, rec] : impl_->checkpoints) {
         (void)id;
-        if (rec.lifecycle == CheckpointLifecycle::kCommitted) {
-            rep.logical_bytes += rec.descriptor.logical_size;
+        if (rec.lifecycle != CheckpointLifecycle::kDeleted) {
+            rep.logical_bytes += rec.manifest.logical_size;
         }
     }
     rep.deduplicated_bytes = rep.logical_bytes >= rep.committed_bytes
@@ -79,6 +80,11 @@ void CheckpointStore::reset_authority() {
             rec.lifecycle == CheckpointLifecycle::kCreating) {
             rec.lifecycle = CheckpointLifecycle::kFailed;
         }
+        // What earlier incarnations verified has to be shown again.
+        if (rec.integrity == IntegrityState::kVerified) {
+            rec.integrity = IntegrityState::kUnverified;
+        }
+        rec.freshness = Freshness::kRevalidationRequired;
     }
     for (auto& [id, b] : impl_->blobs) {
         (void)id;
@@ -88,6 +94,16 @@ void CheckpointStore::reset_authority() {
         if (b.integrity != IntegrityState::kCorrupt) {
             b.integrity = IntegrityState::kUnverified;
         }
+    }
+    for (auto& [id, r] : impl_->replicas) {
+        (void)id;
+        if (r.integrity == IntegrityState::kVerified) {
+            r.integrity = IntegrityState::kUnverified;
+        }
+    }
+    for (auto& [id, p] : impl_->placements) {
+        (void)id;
+        p.freshness = Freshness::kRevalidationRequired;
     }
     impl_->gc.phase = GcPhase::kIdle;
     impl_->active_restores.clear();

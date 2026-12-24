@@ -48,7 +48,7 @@ public:
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
-        inet_pton(AF_INET, host, &addr.sin_addr);
+        if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) return false;
         fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd == INVALID_SOCKET) return false;
         if (connect(fd, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) return false;
@@ -63,6 +63,7 @@ public:
         if (!read_exact(fd, hdr, 11)) throw_error(ErrorCode::kTruncated, "reply header missing");
         std::uint32_t len = (std::uint32_t)((std::uint8_t)hdr[7] | ((std::uint8_t)hdr[8] << 8) |
                                             ((std::uint8_t)hdr[9] << 16) | ((std::uint8_t)hdr[10] << 24));
+        if (len > P::kMaxPayloadBytes) throw_error(ErrorCode::kMalformed, "reply too large");
         std::vector<std::uint8_t> rest(len + 4);
         if (!read_exact(fd, rest.data(), (int)rest.size())) throw_error(ErrorCode::kTruncated, "reply truncated");
         Bytes full(reinterpret_cast<const Byte*>(hdr), reinterpret_cast<const Byte*>(hdr) + 11);
@@ -76,11 +77,9 @@ public:
     }
 };
 
-std::uint64_t parse_u64(const std::string& s) { return std::stoull(s); }
+std::uint64_t parse_u64(const std::string& s) { return proto_ops::parse_number(s); }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
     std::string host = "127.0.0.1";
     std::uint16_t port = 33123;
     std::uint64_t boot = 1;
@@ -90,13 +89,25 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--host" && i + 1 < argc) host = argv[++i];
-        else if (a == "--port" && i + 1 < argc) port = (std::uint16_t)std::stoi(argv[++i]);
+        else if (a == "--port" && i + 1 < argc) {
+            const std::uint64_t p = parse_u64(argv[++i]);
+            if (p == 0 || p > 65535) throw_error(ErrorCode::kInvalidArgument, "port out of range");
+            port = (std::uint16_t)p;
+        }
         else if (a == "--boot" && i + 1 < argc) boot = parse_u64(argv[++i]);
         else if (a == "--epoch" && i + 1 < argc) epoch = parse_u64(argv[++i]);
         else { if (command.empty()) command = a; else args.push_back(a); }
     }
+    const std::size_t needed = command == "publish" ? 3 : command == "retain" ? 2
+        : (command == "family" || command == "verify" || command == "restore" || command == "retire" ||
+           command == "sleep") ? 1 : 0;
+    if (args.size() < needed || (command == "publish" && args[1].empty())) {
+        std::cerr << "worker: " << command << " needs " << needed << " argument(s)\n";
+        return 2;
+    }
+    int rc = 0;
     WSADATA ws;
-    WSAStartup(MAKEWORD(2, 2), &ws);
+    if (WSAStartup(MAKEWORD(2, 2), &ws) != 0) { std::cerr << "worker: WSAStartup failed\n"; return 1; }
     Client c;
     c.boot = boot;
     c.epoch = epoch;
@@ -130,6 +141,7 @@ int main(int argc, char** argv) {
             auto reply = c.request(P::MessageKind::kVerify, ByteView(enc.data(), enc.size()));
             auto iv = BinReader(ByteView(reply.data(), reply.size())).u64();
             std::cout << "WORKER[" << boot << "] verify id=" << args[0] << " integrity=" << iv << "\n";
+            if (iv != static_cast<std::uint64_t>(IntegrityState::kVerified)) rc = 1;
         } else if (command == "restore") {
             std::uint64_t id = parse_u64(args[0]);
             proto_ops::AuthorityEnvelope a; a.boot = boot; a.epoch = c.epoch; a.generation = 1;
@@ -153,7 +165,8 @@ int main(int argc, char** argv) {
             auto n = BinReader(ByteView(reply.data(), reply.size())).u64();
             std::cout << "WORKER[" << boot << "] gc reclaimed=" << n << "\n";
         } else if (command == "retain") {
-            auto enc = proto_ops::encode_retain(parse_u64(args[0]), parse_u64(args[1]));
+            proto_ops::AuthorityEnvelope a; a.boot = boot; a.epoch = c.epoch; a.generation = 1;
+            auto enc = proto_ops::encode_retain(a, parse_u64(args[0]), parse_u64(args[1]));
             auto reply = c.request(P::MessageKind::kRetain, ByteView(enc.data(), enc.size()));
             std::cout << "WORKER[" << boot << "] retention set latest=" << BinReader(ByteView(reply.data(), reply.size())).u64() << "\n";
         } else if (command == "retire") {
@@ -176,11 +189,24 @@ int main(int argc, char** argv) {
             std::cout << "WORKER[" << boot << "] slept\n";
         } else {
             std::cout << "worker: unknown command " << command << "\n";
+            rc = 2;
         }
     } catch (const CheckpointStoreError& e) {
         std::cout << "WORKER[" << boot << "] ERROR code=" << to_string(e.code()) << " msg=" << e.what() << "\n";
+        rc = 1;
     }
     closesocket(c.fd);
     WSACleanup();
-    return 0;
+    return rc;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::cerr << "worker: " << e.what() << "\n";
+        return 2;
+    }
 }

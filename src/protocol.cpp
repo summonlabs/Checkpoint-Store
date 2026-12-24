@@ -31,6 +31,9 @@ const char* to_string(MessageKind kind) noexcept {
 }
 
 Bytes encode_frame(MessageKind kind, ByteView payload) {
+    if (payload.size() > kMaxPayloadBytes) {
+        throw_error(ErrorCode::kOverflow, "protocol payload too large");  // no receiver accepts it.
+    }
     Bytes out;
     out.reserve(4 + 2 + 1 + 4 + payload.size() + 4);
     auto put_le32 = [&](std::uint32_t v) {

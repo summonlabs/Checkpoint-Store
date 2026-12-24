@@ -43,7 +43,8 @@ struct CheckpointStore::Impl {
     // Backends by id.
     std::unordered_map<StorageBackendId, BackendPtr> backends;
     StorageBackendId primary_backend_id;
-
+    // Latest-N of a family without a policy of its own.
+    std::uint64_t default_latest_n = 1;
     // Authoritative logical state.
     std::unordered_map<CheckpointFamilyId, FamilyRecord> families;
     std::unordered_map<CheckpointId, CheckpointRecord> checkpoints;
@@ -79,6 +80,12 @@ struct CheckpointStore::Impl {
 
 namespace checkpointstore::detail {
 
+// The digest over the canonical form of a manifest. States written before the
+// ancestry was part of it are recognized by `with_ancestry` = false.
+[[nodiscard]] crypto::Sha256Digest manifest_semantic_digest(const CheckpointManifest& m, bool with_ancestry = true);
+
+// Re-evaluates the durability of a checkpoint from its replicas as they are now.
+void refresh_durability(const CheckpointStore::Impl& impl, CheckpointStore::Impl::CheckpointRecord& rec);
 // Computes the set of checkpoint ids protected from GC under the active
 // retention policies. Deleted/retired-and-swept checkpoints are never treated
 // as still retaining blobs. Shared by GC and retention logic.

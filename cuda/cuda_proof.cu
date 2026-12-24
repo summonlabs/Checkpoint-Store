@@ -40,12 +40,13 @@ int main() {
     store.register_backend(StorageBackendId(1), std::make_shared<LocalBackend>(root / "store", StorageBackendId(1)));
     auto fam = store.create_family(OwnerId(1));
     Bytes data = pattern('K', 4 * 1024 * 1024);
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<Byte>((i * 31 + i / 4096) & 0xFF);
     auto d = store.make_full_descriptor(fam, OwnerId(1), data.size());
     store.publish(d, ByteView(data.data(), data.size()));
 
     // Restore verified bytes from the checkpoint (verified CPU path).
     auto rc = store.restore(RestoreId(1), d.id);
-    if (rc.integrity != IntegrityState::kVerified) { std::cout << "FAIL: restore not verified\n"; return 1; }
+    if (rc.integrity != IntegrityState::kVerified || rc.bytes != data) { std::cout << "FAIL: restore not verified\n"; return 1; }
     const std::size_t n = rc.bytes.size();
 
     // Allocate device buffer, H2D.
@@ -84,10 +85,9 @@ int main() {
     cudaFree(dev_in);
     cudaFree(dev_out);
     err = cudaDeviceReset();
-    err = cudaGetLastError();
     std::cout << "CUDA state after reset: " << (err == cudaSuccess ? "CLEAN" : "DIRTY") << "\n";
     std::cout << "EXPLICIT: this is LOCAL_CHECKPOINT_TO_CUDA_RESTORE; it is NOT GPUDirect Storage and makes no direct storage->GPU DMA claim.\n";
 
     std::filesystem::remove_all(root);
-    return parity ? 0 : 1;
+    return parity && err == cudaSuccess ? 0 : 1;
 }

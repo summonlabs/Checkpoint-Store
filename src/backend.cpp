@@ -11,6 +11,8 @@ bool is_reserved_windows_name(std::string_view comp) {
     // Reserved device names under Windows; reject them as path components to
     // prevent device/alternate-data-stream confusion.
     auto lower = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+    // A device keeps its meaning with any extension: "nul.txt" is "nul".
+    comp = comp.substr(0, comp.find('.'));
     std::string c;
     c.reserve(comp.size());
     for (char ch : comp) {
@@ -57,10 +59,18 @@ bool validate_backend_key(std::string_view key) {
     if (key.front() == '/' || key.front() == '\\') {
         return false;
     }
+    // Backslashes separate components on Windows: a component holding one could
+    // hide a traversal. The others cannot be stored on every platform.
+    for (const char ch : key) {
+        if (static_cast<unsigned char>(ch) < 0x20 ||
+            std::string_view("\\<>\"|?*").find(ch) != std::string_view::npos) {
+            return false;
+        }
+    }
     if (key.size() >= 2 && std::isalpha(static_cast<unsigned char>(key[0])) && key[1] == ':') {
         return false;
     }
-    // Split on '/' and '\\', reject empty/dot/dotdot/reserved components.
+    // Split on '/', reject empty/dot/dotdot/reserved components.
     std::size_t start = 0;
     while (start <= key.size()) {
         std::size_t end = key.find('/', start);

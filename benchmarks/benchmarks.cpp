@@ -18,9 +18,16 @@ static std::uint64_t now_ns() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 static Bytes pattern(char c, std::size_t n){ Bytes b(n); for(auto&x:b) x=Byte(c); return b; }
+// Content without two equal chunks, so that a write really writes all of it.
+static Bytes distinct(std::size_t n) {
+    Bytes b(n);
+    std::uint64_t x = 0x9E3779B97F4A7C15ull;
+    for (auto& v : b) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; v = static_cast<Byte>(x & 0xFF); }
+    return b;
+}
 static void report(const char* name, std::uint64_t ops, std::uint64_t ns, std::uint64_t bytes = 0) {
     double us = (double)ns / 1000.0;
-    double ops_per_s = ops ? (1000.0 * (double)ops / us) : 0.0;
+    double ops_per_s = us > 0 ? (1e6 * (double)ops / us) : 0.0;
     std::cout << name << ": " << ops << " ops in " << us << " us => " << ops_per_s << " ops/s";
     if (bytes) {
         double mb = (double)bytes / (1024.0 * 1024.0);
@@ -78,7 +85,7 @@ int main() {
         CheckpointStore store(o);
         store.register_backend(StorageBackendId(1), std::make_shared<LocalBackend>(root / "store", StorageBackendId(1)));
         auto fam = store.create_family(OwnerId(1));
-        Bytes cp = pattern('C', 4 * 1024 * 1024);
+        Bytes cp = distinct(4 * 1024 * 1024);
         auto d = store.make_full_descriptor(fam, OwnerId(1), cp.size());
         std::uint64_t t0 = now_ns();
         auto pub = store.publish(d, ByteView(cp.data(), cp.size()));
@@ -89,6 +96,7 @@ int main() {
         auto rc = store.restore(RestoreId(1), d.id);
         std::uint64_t t3 = now_ns();
         report("restore", 1, t3 - t2, rc.bytes.size());
+        if (rc.bytes != cp) { std::cout << "FAILED: restored content differs\n"; return 1; }
     }
     // Real local I/O sequential write/read at larger size.
     {
@@ -96,7 +104,7 @@ int main() {
         CheckpointStore store(o);
         store.register_backend(StorageBackendId(1), std::make_shared<LocalBackend>(root / "store2", StorageBackendId(1)));
         auto fam = store.create_family(OwnerId(1));
-        Bytes big = pattern('W', 64 * 1024 * 1024);
+        Bytes big = distinct(64 * 1024 * 1024);
         auto d = store.make_full_descriptor(fam, OwnerId(1), big.size());
         std::uint64_t t0 = now_ns();
         auto pub = store.publish(d, ByteView(big.data(), big.size()));
@@ -110,6 +118,9 @@ int main() {
         std::cout << "local sequential checkpoint read: " << (double)rc.bytes.size()/(1024.0*1024.0) << " MiB in "
                   << (double)(t3-t2)/1e6 << " ms = " << ((double)rc.bytes.size()/(1024.0*1024.0)) / ((double)(t3-t2)/1e9)
                   << " MiB/s (LOCAL_FILESYSTEM observed)\n";
+        if (rc.bytes != big || pub.unique_physical_bytes != big.size()) {
+            std::cout << "FAILED: not every byte was written and read back\n"; return 1;
+        }
         std::cout << "chunk_size=" << o.chunk_size << " chunk_count=" << pub.manifest.chunks.size()
                   << " dedup_ratio=" << (pub.manifest.logical_size / (double)pub.unique_physical_bytes) << "\n";
     }

@@ -41,7 +41,7 @@ if(MSVC)
   set(checkpointstore_extra_defs
       NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 else()
-  add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-Werror>")
 endif()
 
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
@@ -59,7 +59,6 @@ add_library(checkpointstore STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/chunking.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/local_backend.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/synthetic_backend.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/dedup.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/store.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/persistence.cpp
@@ -91,6 +90,7 @@ if(WIN32)
 endif()
 
 if(CHECKPOINTSTORE_ENABLE_SYNTHETIC_BACKENDS)
+  target_sources(checkpointstore PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/synthetic_backend.cpp)
   target_compile_definitions(checkpointstore PUBLIC CHECKPOINTSTORE_SYNTHETIC_BACKENDS=1)
 endif()
 
@@ -147,9 +147,13 @@ if(CHECKPOINTSTORE_BUILD_BENCHMARKS)
   add_subdirectory(benchmarks)
 endif()
 add_subdirectory(cli)
-add_subdirectory(tools)
-
+if(WIN32)
+  add_subdirectory(tools)  # the coordinator and the worker use Winsock.
+endif()
 if(CHECKPOINTSTORE_ENABLE_CUDA_PROOF)
+  if(NOT CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES native)  # the proof runs on this machine.
+  endif()
   enable_language(CUDA)
   add_subdirectory(cuda)
 endif()

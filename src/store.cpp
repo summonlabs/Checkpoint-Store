@@ -6,11 +6,10 @@
 
 #include <checkpointstore/base/error.hpp>
 #include <checkpointstore/crypto/hash.hpp>
+#include <checkpointstore/replication.hpp>
 #include <checkpointstore/storage/chunking.hpp>
 #include <checkpointstore/storage/dedup.hpp>
 #include <checkpointstore/storage/local_backend.hpp>
-#include <checkpointstore/storage/synthetic_backend.hpp>
-
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
@@ -33,8 +32,24 @@ BackendKey blob_key(const crypto::Sha256Digest& d) {
     return BackendKey{"blobs/" + blob_prefix(d) + "/" + crypto::hex(d)};
 }
 
-// Canonical manifest encoding for the semantic digest.
-crypto::Sha256Digest manifest_semantic_digest(const CheckpointManifest& m) {
+// Which kind of replica a backend holds follows from the backend, not from the
+// store using it as its primary one.
+ReplicaSourceKind source_kind_of(const BackendDescriptor& b) {
+    if (b.provenance != Provenance::kSynthetic) {
+        return ReplicaSourceKind::kLocal;
+    }
+    switch (b.tier_class) {
+        case StorageTierClass::kObjectStorageClass: return ReplicaSourceKind::kSyntheticObject;
+        case StorageTierClass::kArchivalClass: return ReplicaSourceKind::kSyntheticArchive;
+        default: return ReplicaSourceKind::kSyntheticRemote;
+    }
+}
+
+}  // namespace
+
+namespace detail {
+
+crypto::Sha256Digest manifest_semantic_digest(const CheckpointManifest& m, bool with_ancestry) {
     BinWriter w;
     w.id(m.id);
     w.generation(m.generation);
@@ -50,14 +65,35 @@ crypto::Sha256Digest manifest_semantic_digest(const CheckpointManifest& m) {
     w.u8(static_cast<std::uint8_t>(m.provenance));
     w.u8(static_cast<std::uint8_t>(m.durability));
     w.u64(m.required_replica_count);
+    if (with_ancestry) {
+        w.u32(static_cast<std::uint32_t>(m.lineage.size()));
+        for (const auto& l : m.lineage) {
+            w.id(l);
+        }
+        w.id(m.parent.value_or(CheckpointId{}));
+        w.id(m.base.value_or(CheckpointId{}));
+    }
     return crypto::sha256(ByteView(w.data().data(), w.data().size()));
 }
 
-}  // namespace
+void refresh_durability(const CheckpointStore::Impl& impl, CheckpointStore::Impl::CheckpointRecord& rec) {
+    std::vector<ReplicaDescriptor> members;
+    for (const auto rid : rec.replica_set.replicas) {
+        const auto it = impl.replicas.find(rid);
+        if (it != impl.replicas.end()) {
+            members.push_back(it->second);
+        }
+    }
+    rec.replica_set.durability_state =
+        evaluate_replica_durability(rec.replica_set.required_replica_count, members);
+}
+
+}  // namespace detail
 
 CheckpointStore::CheckpointStore(StoreOptions options) : options_(std::move(options)) {
     impl_ = std::make_unique<Impl>();
     impl_->primary_backend_id = options_.primary_backend_id;
+    impl_->default_latest_n = std::max<std::uint64_t>(options_.default_retention_latest_n, 1);
 }
 
 CheckpointStore::~CheckpointStore() = default;
@@ -161,6 +197,9 @@ PublishedCheckpoint CheckpointStore::publish(const CheckpointDescriptor& descrip
         ++impl_->counters.stale_rejections;
         throw_error(ErrorCode::kStaleGeneration, "publish generation is stale");
     }
+    if (descriptor.logical_size != data.size()) {
+        throw_error(ErrorCode::kInvalidArgument, "descriptor size does not match the content");
+    }
     if (!FixedChunker::valid_chunk_size(options_.chunk_size)) {
         throw_error(ErrorCode::kInvalidArgument, "invalid configured chunk size");
     }
@@ -182,10 +221,12 @@ PublishedCheckpoint CheckpointStore::publish(const CheckpointDescriptor& descrip
     std::vector<ChunkDescriptor> chunk_descriptors;
     std::vector<ManifestEntry> manifest_entries;
     std::map<ChunkId, std::uint64_t> chunk_sizes;
-    std::vector<BackendKey> new_blob_keys;
-    std::vector<crypto::Sha256Digest> new_digests;
+    // What a failure gives back: every reference taken in the dedup table and
+    // every record added on the way. Content nobody else refers to goes too.
+    std::vector<crypto::Sha256Digest> taken;
+    std::vector<PlacementId> new_placements;
     std::uint64_t write_size = 0;
-
+    const BackendDescriptor home = underlay.descriptor();
     try {
         for (const auto& slice : slices) {
             const auto blob_id = blob_id_from_digest(slice.digest);
@@ -226,48 +267,56 @@ PublishedCheckpoint CheckpointStore::publish(const CheckpointDescriptor& descrip
             if (!reused) {
                 underlay.put_temp(bkey, ByteView(slice.bytes.data(), slice.bytes.size()));
                 underlay.commit(bkey);
-                (void)dedup_.insert(blob_id, slice.digest, slice.bytes.size(),
-                                    IntegrityState::kVerified, BlobGeneration(1));
+                if (!dedup_.insert(blob_id, slice.digest, slice.bytes.size(),
+                                   IntegrityState::kVerified, BlobGeneration(1))) {
+                    // Known content whose stored copy was damaged or gone: the
+                    // new copy took its place, and this chunk refers to it too.
+                    (void)dedup_.add_reference(slice.digest);
+                }
                 cd.blob_id = blob_id;
                 cd.integrity = IntegrityState::kVerified;
                 ++result.dedup_misses;
                 write_size += slice.bytes.size();
-                new_blob_keys.push_back(bkey);
-                new_digests.push_back(slice.digest);
             }
+            taken.push_back(slice.digest);
 
             auto bit = impl_->blobs.find(cd.blob_id);
+            if (bit != impl_->blobs.end() && !crypto::equal(bit->second.digest, cd.digest)) {
+                // Blob and chunk ids are shortened digests: two contents with
+                // the same id cannot be told apart by a manifest.
+                throw_error(ErrorCode::kConflict, "two different contents share one blob id");
+            }
             if (bit == impl_->blobs.end()) {
                 BlobDescriptor bd;
                 bd.id = cd.blob_id;
                 bd.generation = BlobGeneration(1);
                 bd.physical_size = cd.physical_size;
                 bd.digest = cd.digest;
-                bd.refcount = dedup_.refcount(slice.digest);
-                bd.tier = StorageTierClass::kLocalFilesystem;
-                bd.provenance = Provenance::kMeasured;
-                bd.integrity = cd.integrity;
-                bd.replicas.push_back(replica_id);
-                impl_->blobs.emplace(bd.id, bd);
-            } else {
-                if (std::find(bit->second.replicas.begin(), bit->second.replicas.end(),
-                              replica_id) == bit->second.replicas.end()) {
-                    bit->second.replicas.push_back(replica_id);
-                }
+                bd.tier = home.tier_class;
+                bd.provenance = home.provenance;
+                bd.freshness = Freshness::kCurrent;
+                bit = impl_->blobs.emplace(bd.id, bd).first;
+            }
+            bit->second.integrity = cd.integrity;
+            bit->second.refcount = dedup_.refcount(slice.digest);
+            if (std::find(bit->second.replicas.begin(), bit->second.replicas.end(),
+                          replica_id) == bit->second.replicas.end()) {
+                bit->second.replicas.push_back(replica_id);
             }
 
             PlacementDescriptor pd;
             pd.id = PlacementId(impl_->next_id_counter++);
             pd.generation = PlacementGeneration(1);
             pd.replica_id = replica_id;
-            pd.tier_id = StorageTierId(1);
+            pd.tier_id = home.tier_id;
             pd.backend_id = impl_->primary_backend_id;
-            pd.node_id = StorageNodeId(1);
-            pd.volume_id = VolumeId(1);
+            pd.node_id = home.node_id;
+            pd.volume_id = home.volume_id;
             pd.bytes = cd.physical_size;
-            pd.provenance = Provenance::kMeasured;
+            pd.provenance = home.provenance;
             pd.freshness = Freshness::kCurrent;
             impl_->placements.emplace(pd.id, pd);
+            new_placements.push_back(pd.id);
             cd.placements.push_back(pd.id);
 
             chunk_descriptors.push_back(cd);
@@ -326,8 +375,7 @@ PublishedCheckpoint CheckpointStore::publish(const CheckpointDescriptor& descrip
         manifest.provenance = descriptor.provenance;
         manifest.durability = descriptor.durability;
         manifest.required_replica_count = descriptor.required_replica_count;
-        manifest.semantic_digest = manifest_semantic_digest(manifest);
-
+        manifest.semantic_digest = detail::manifest_semantic_digest(manifest);
         Impl::CheckpointRecord rec;
         rec.descriptor = descriptor;
         rec.manifest = manifest;
@@ -340,12 +388,12 @@ PublishedCheckpoint CheckpointStore::publish(const CheckpointDescriptor& descrip
         rd.id = replica_id;
         rd.generation = ReplicaGeneration(1);
         rd.backend_id = impl_->primary_backend_id;
-        rd.source_kind = ReplicaSourceKind::kLocal;
-        rd.tier = StorageTierClass::kLocalFilesystem;
+        rd.source_kind = source_kind_of(home);
+        rd.tier = home.tier_class;
         rd.integrity = IntegrityState::kVerified;
         rd.role = ReplicaRole::kAuthoritative;
         rd.physical_size = write_size;
-        rd.provenance = Provenance::kMeasured;
+        rd.provenance = home.provenance;
         impl_->replicas.emplace(rd.id, rd);
 
         ReplicaSet rs;
@@ -357,7 +405,7 @@ PublishedCheckpoint CheckpointStore::publish(const CheckpointDescriptor& descrip
                                   ? ReplicaDurabilityState::kHealthy
                                   : ReplicaDurabilityState::kUnderReplicated;
         rs.placement_generation = PlacementGeneration(1);
-        rs.provenance = Provenance::kMeasured;
+        rs.provenance = home.provenance;
         rec.replica_set = rs;
 
         impl_->checkpoints.emplace(descriptor.id, rec);
@@ -372,35 +420,32 @@ PublishedCheckpoint CheckpointStore::publish(const CheckpointDescriptor& descrip
         result.unique_physical_bytes = write_size;
         result.deduplicated_bytes = data.size() >= write_size ? (data.size() - write_size) : 0;
 
-        auto& acct = impl_->counters;
-        acct.checkpoint_count = static_cast<std::uint64_t>(impl_->checkpoints.size());
-        acct.committed_checkpoint_count = acct.checkpoint_count;
-        acct.manifest_count = static_cast<std::uint64_t>(impl_->checkpoints.size());
-        acct.logical_bytes += data.size();
-        acct.chunk_count += chunk_descriptors.size();
-        acct.blob_count = static_cast<std::uint64_t>(impl_->blobs.size());
-        acct.unique_physical_bytes = dedup_.unique_physical_bytes();
-        acct.deduplicated_bytes = acct.logical_bytes > acct.unique_physical_bytes
-                                      ? (acct.logical_bytes - acct.unique_physical_bytes)
-                                      : 0;
-        acct.replica_count = static_cast<std::uint64_t>(impl_->replicas.size());
-        acct.placement_count = static_cast<std::uint64_t>(impl_->placements.size());
-        acct.blob_references = static_cast<std::uint64_t>(dedup_.size());
+        recount_unlocked();
         return result;
     } catch (...) {
-        // Rollback: existing shared blobs are untouched. New unreferenced blobs
-        // become reclaimable; reservations are released; tombstones removed.
-        for (const auto& key : new_blob_keys) {
-            try {
-                underlay.remove(key);
-            } catch (...) {
-            }
+        // Rollback: shared blobs keep the references of their other users; what
+        // only this publication brought in is removed again.
+        for (const auto pid : new_placements) {
+            impl_->placements.erase(pid);
         }
-        for (const auto& d : new_digests) {
-            try {
-                (void)dedup_.release_reference(d);
-                (void)dedup_.release_until_orphan(d);
-            } catch (...) {
+        for (const auto& d : taken) {
+            (void)dedup_.release_reference(d);
+        }
+        for (const auto& d : taken) {
+            const auto bit = impl_->blobs.find(blob_id_from_digest(d));
+            const bool ours = bit != impl_->blobs.end() && crypto::equal(bit->second.digest, d);
+            if (dedup_.release_until_orphan(d)) {
+                try {
+                    underlay.remove(blob_key(d));
+                } catch (...) {
+                }
+                if (ours) {
+                    impl_->blobs.erase(bit);
+                }
+            } else if (ours) {
+                auto& reps = bit->second.replicas;
+                reps.erase(std::remove(reps.begin(), reps.end(), replica_id), reps.end());
+                bit->second.refcount = dedup_.refcount(d);
             }
         }
         throw;
@@ -475,10 +520,56 @@ std::vector<CheckpointId> CheckpointStore::list_checkpoints() const {
         (void)rec;
         out.push_back(id);
     }
+    std::sort(out.begin(), out.end());
     return out;
 }
 
+// Sets every counter that describes the present state from that state.
+void CheckpointStore::recount_unlocked() {
+    auto& a = impl_->counters;
+    a.family_count = impl_->families.size();
+    a.checkpoint_count = impl_->checkpoints.size();
+    a.manifest_count = impl_->checkpoints.size();
+    a.committed_checkpoint_count = 0;
+    a.logical_bytes = 0;
+    a.chunk_count = 0;
+    for (const auto& [id, rec] : impl_->checkpoints) {
+        (void)id;
+        if (rec.lifecycle == CheckpointLifecycle::kCommitted) {
+            ++a.committed_checkpoint_count;
+        }
+        if (rec.lifecycle != CheckpointLifecycle::kDeleted) {
+            a.logical_bytes += rec.manifest.logical_size;
+            a.chunk_count += rec.chunks.size();
+        }
+    }
+    a.blob_count = impl_->blobs.size();
+    a.blob_references = 0;
+    for (const auto& [digest, entry] : dedup_.snapshot()) {
+        (void)digest;
+        a.blob_references += entry.refcount;
+    }
+    a.unique_physical_bytes = dedup_.unique_physical_bytes();
+    a.deduplicated_bytes = a.logical_bytes >= a.unique_physical_bytes
+                               ? (a.logical_bytes - a.unique_physical_bytes)
+                               : 0;
+    a.replica_count = impl_->replicas.size();
+    a.placement_count = impl_->placements.size();
+    a.gc_eligible_checkpoints = gc_eligible_checkpoints_unlocked().size();
+}
+
+WorkerBootId CheckpointStore::boot_id() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
+    return options_.boot_id;
+}
+
+CoordinatorEpoch CheckpointStore::coordinator_epoch() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
+    return coordinator_epoch_;
+}
+
 void CheckpointStore::set_coordinator_epoch(CoordinatorEpoch epoch) noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
     coordinator_epoch_ = epoch;
 }
 

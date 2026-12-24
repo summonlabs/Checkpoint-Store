@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <map>
 #include <vector>
-
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -26,42 +28,80 @@
 namespace checkpointstore {
 namespace detail {
 
-void atomic_write_file(const std::filesystem::path& path, ByteView data) {
-    const auto dir = path.parent_path();
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    const auto tmp = path.string() + ".tmp." + std::to_string(
-        static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()));
-    {
-        std::ofstream out(std::filesystem::path(tmp), std::ios::binary | std::ios::trunc);
-        if (!out) {
-            throw_error(ErrorCode::kIo, "cannot open state temp for write");
-        }
-        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        out.flush();
-        if (!out.good()) {
-            std::filesystem::remove(tmp, ec);
-            throw_error(ErrorCode::kIo, "state temp write failed");
-        }
-    }
+void write_durable_file(const std::filesystem::path& path, ByteView data) {
 #ifdef _WIN32
-    {
-        HANDLE h = ::CreateFileW(std::filesystem::path(tmp).c_str(), GENERIC_READ | GENERIC_WRITE,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                                 FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            ::FlushFileBuffers(h);
-            ::CloseHandle(h);
+    HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        throw_error(ErrorCode::kIo, "cannot open temp for write");
+    }
+    bool ok = true;
+    for (std::size_t done = 0; ok && done < data.size();) {
+        const std::size_t left = data.size() - done;
+        const DWORD part = left > (1u << 30) ? (1u << 30) : static_cast<DWORD>(left);
+        DWORD written = 0;
+        ok = ::WriteFile(h, data.data() + done, part, &written, nullptr) != 0 && written == part;
+        done += written;
+    }
+    ok = ok && ::FlushFileBuffers(h) != 0;
+    ok = ::CloseHandle(h) != 0 && ok;
+#else
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (f == nullptr) {
+        throw_error(ErrorCode::kIo, "cannot open temp for write");
+    }
+    bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    ok = std::fflush(f) == 0 && ok;
+    ok = ::fsync(::fileno(f)) == 0 && ok;
+    ok = std::fclose(f) == 0 && ok;
+#endif
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        throw_error(ErrorCode::kIo, "temp write failed");
+    }
+}
+
+void replace_file(const std::filesystem::path& from, const std::filesystem::path& to) {
+#ifdef _WIN32
+    for (int attempt = 0;; ++attempt) {
+        if (::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+            return;
         }
+        // Another process that has the file open delays the replacement.
+        const DWORD code = ::GetLastError();
+        if (attempt >= 200 || (code != ERROR_SHARING_VIOLATION && code != ERROR_ACCESS_DENIED)) {
+            break;
+        }
+        ::Sleep(10);
+    }
+#else
+    std::error_code rename_error;
+    std::filesystem::rename(from, to, rename_error);
+    if (!rename_error) {
+        return;
     }
 #endif
-    if (std::filesystem::exists(path, ec)) {
-        std::filesystem::remove(path, ec);
-    }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        throw_error(ErrorCode::kIo, "state rename failed");
-    }
+    std::error_code ec;
+    std::filesystem::remove(from, ec);
+    throw_error(ErrorCode::kIo, "rename failed");
+}
+
+std::uint64_t process_number() {
+#ifdef _WIN32
+    return ::GetCurrentProcessId();
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
+void atomic_write_file(const std::filesystem::path& path, ByteView data) {
+    static std::atomic<std::uint64_t> counter{0};
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::filesystem::path tmp = path;
+    tmp += "." + std::to_string(process_number()) + "-" + std::to_string(++counter) + ".tmp";
+    write_durable_file(tmp, data);
+    replace_file(tmp, path);
 }
 
 std::string read_file(const std::filesystem::path& path) {
@@ -79,6 +119,9 @@ std::string read_file(const std::filesystem::path& path) {
     data.resize(static_cast<std::size_t>(size));
     if (size > 0) {
         in.read(data.data(), size);
+        if (!in) {
+            throw_error(ErrorCode::kIo, "state file read failed");
+        }
     }
     return data;
 }
@@ -89,9 +132,19 @@ namespace {
 
 constexpr std::uint32_t kFormatVersion = 1;
 constexpr std::uint32_t kMaxBodyBytes = 1u << 31;  // 2 GiB body ceiling
-constexpr std::uint32_t kMaxRecords = 1u << 22;    // ~4M record ceiling (bounded)
 
-std::uint32_t frame_type_u8(std::uint8_t v) { return v; }
+// A count can never exceed the bytes that are left to hold its records.
+std::size_t read_count(BinReader& r) { return decode_count(r.u32(), r.remaining()); }
+
+// Reads an enumeration whose last value is `last`.
+template <typename E>
+E read_enum(BinReader& r, E last) {
+    const std::uint8_t v = r.u8();
+    if (v > static_cast<std::uint8_t>(last)) {
+        throw_error(ErrorCode::kMalformed, "undefined enumeration value in state");
+    }
+    return static_cast<E>(v);
+}
 
 void write_descriptor(BinWriter& w, const CheckpointDescriptor& d) {
     w.id(d.id);
@@ -132,7 +185,7 @@ void read_descriptor(BinReader& r, CheckpointDescriptor& d) {
     d.id = r.id<detail::CheckpointIdTag>();
     d.family_id = r.id<detail::CheckpointFamilyIdTag>();
     d.generation = r.generation<detail::CheckpointGenerationTag>();
-    d.kind = static_cast<CheckpointKind>(r.u8());
+    d.kind = read_enum(r, CheckpointKind::kSynthetic);
     d.logical_size = r.u64();
     d.created_at = r.time_point();
     d.owner_id = r.id<detail::OwnerIdTag>();
@@ -144,23 +197,23 @@ void read_descriptor(BinReader& r, CheckpointDescriptor& d) {
     if (r.boolean()) {
         d.base_checkpoint = r.id<detail::CheckpointIdTag>();
     }
-    const auto lc = decode_count(r.u32(), kMaxRecords);
+    const auto lc = read_count(r);
     d.lineage.clear();
     d.lineage.reserve(lc);
     for (std::size_t i = 0; i < lc; ++i) {
         d.lineage.push_back(r.id<detail::CheckpointIdTag>());
     }
-    const auto dc = decode_count(r.u32(), kMaxRecords);
+    const auto dc = read_count(r);
     d.references.clear();
     d.references.reserve(dc);
     for (std::size_t i = 0; i < dc; ++i) {
         d.references.push_back(r.id<detail::CheckpointIdTag>());
     }
     d.compatibility = r.string();
-    d.retention = static_cast<RetentionClass>(r.u8());
-    d.durability = static_cast<DurabilityClass>(r.u8());
-    d.restore_priority = static_cast<RestorePriority>(r.u8());
-    d.provenance = static_cast<Provenance>(r.u8());
+    d.retention = read_enum(r, RetentionClass::kGcEligible);
+    d.durability = read_enum(r, DurabilityClass::kArchival);
+    d.restore_priority = read_enum(r, RestorePriority::kBackground);
+    d.provenance = read_enum(r, Provenance::kUnknown);
     d.policy_generation = r.generation<detail::PolicyGenerationTag>();
     d.required_replica_count = r.u64();
 }
@@ -200,7 +253,7 @@ void read_manifest(BinReader& r, CheckpointManifest& m) {
     m.generation = r.generation<detail::ManifestGenerationTag>();
     m.checkpoint_id = r.id<detail::CheckpointIdTag>();
     m.checkpoint_generation = r.generation<detail::CheckpointGenerationTag>();
-    const auto cc = decode_count(r.u32(), kMaxRecords);
+    const auto cc = read_count(r);
     m.chunks.clear();
     m.chunks.reserve(cc);
     for (std::size_t i = 0; i < cc; ++i) {
@@ -211,7 +264,7 @@ void read_manifest(BinReader& r, CheckpointManifest& m) {
     }
     m.logical_size = r.u64();
     m.checkpoint_digest = r.sha256();
-    const auto lc = decode_count(r.u32(), kMaxRecords);
+    const auto lc = read_count(r);
     m.lineage.clear();
     m.lineage.reserve(lc);
     for (std::size_t i = 0; i < lc; ++i) {
@@ -223,8 +276,8 @@ void read_manifest(BinReader& r, CheckpointManifest& m) {
     if (r.boolean()) {
         m.base = r.id<detail::CheckpointIdTag>();
     }
-    m.provenance = static_cast<Provenance>(r.u8());
-    m.durability = static_cast<DurabilityClass>(r.u8());
+    m.provenance = read_enum(r, Provenance::kUnknown);
+    m.durability = read_enum(r, DurabilityClass::kArchival);
     m.required_replica_count = r.u64();
     m.semantic_digest = r.sha256();
 }
@@ -256,15 +309,15 @@ void read_chunk(BinReader& r, ChunkDescriptor& c) {
     c.physical_size = r.u64();
     c.digest = r.sha256();
     c.blob_id = r.id<detail::BlobIdTag>();
-    const auto pc = decode_count(r.u32(), kMaxRecords);
+    const auto pc = read_count(r);
     c.placements.clear();
     c.placements.reserve(pc);
     for (std::size_t i = 0; i < pc; ++i) {
         c.placements.push_back(r.id<detail::PlacementIdTag>());
     }
     c.refcount = r.u64();
-    c.provenance = static_cast<Provenance>(r.u8());
-    c.integrity = static_cast<IntegrityState>(r.u8());
+    c.provenance = read_enum(r, Provenance::kUnknown);
+    c.integrity = read_enum(r, IntegrityState::kMissing);
     c.compressed = r.boolean();
     c.payload_encoding = r.string();
 }
@@ -286,15 +339,15 @@ void read_replica_set(BinReader& r, ReplicaSet& s) {
     s.checkpoint_id = r.id<detail::CheckpointIdTag>();
     s.generation = r.generation<detail::CheckpointGenerationTag>();
     s.required_replica_count = r.u64();
-    const auto rc = decode_count(r.u32(), kMaxRecords);
+    const auto rc = read_count(r);
     s.replicas.clear();
     s.replicas.reserve(rc);
     for (std::size_t i = 0; i < rc; ++i) {
         s.replicas.push_back(r.id<detail::ReplicaIdTag>());
     }
-    s.durability_state = static_cast<ReplicaDurabilityState>(r.u8());
+    s.durability_state = read_enum(r, ReplicaDurabilityState::kFailed);
     s.placement_generation = r.generation<detail::PlacementGenerationTag>();
-    s.provenance = static_cast<Provenance>(r.u8());
+    s.provenance = read_enum(r, Provenance::kUnknown);
 }
 
 void write_blob(BinWriter& w, const BlobDescriptor& b) {
@@ -321,11 +374,11 @@ void read_blob(BinReader& r, BlobDescriptor& b) {
     b.digest = r.sha256();
     b.refcount = r.u64();
     b.byte_references = r.u64();
-    b.tier = static_cast<StorageTierClass>(r.u8());
-    b.provenance = static_cast<Provenance>(r.u8());
-    b.integrity = static_cast<IntegrityState>(r.u8());
-    b.freshness = static_cast<Freshness>(r.u8());
-    const auto rc = decode_count(r.u32(), kMaxRecords);
+    b.tier = read_enum(r, StorageTierClass::kUnknown);
+    b.provenance = read_enum(r, Provenance::kUnknown);
+    b.integrity = read_enum(r, IntegrityState::kMissing);
+    b.freshness = read_enum(r, Freshness::kUnknown);
+    const auto rc = read_count(r);
     b.replicas.clear();
     b.replicas.reserve(rc);
     for (std::size_t i = 0; i < rc; ++i) {
@@ -349,12 +402,12 @@ void read_replica(BinReader& r, ReplicaDescriptor& rp) {
     rp.id = r.id<detail::ReplicaIdTag>();
     rp.generation = r.generation<detail::ReplicaGenerationTag>();
     rp.backend_id = r.id<detail::StorageBackendIdTag>();
-    rp.source_kind = static_cast<ReplicaSourceKind>(r.u8());
-    rp.tier = static_cast<StorageTierClass>(r.u8());
-    rp.integrity = static_cast<IntegrityState>(r.u8());
-    rp.role = static_cast<ReplicaRole>(r.u8());
+    rp.source_kind = read_enum(r, ReplicaSourceKind::kSyntheticArchive);
+    rp.tier = read_enum(r, StorageTierClass::kUnknown);
+    rp.integrity = read_enum(r, IntegrityState::kMissing);
+    rp.role = read_enum(r, ReplicaRole::kQuarantined);
     rp.physical_size = r.u64();
-    rp.provenance = static_cast<Provenance>(r.u8());
+    rp.provenance = read_enum(r, Provenance::kUnknown);
 }
 
 void write_placement(BinWriter& w, const PlacementDescriptor& p) {
@@ -379,8 +432,8 @@ void read_placement(BinReader& r, PlacementDescriptor& p) {
     p.node_id = r.id<detail::StorageNodeIdTag>();
     p.volume_id = r.id<detail::VolumeIdTag>();
     p.bytes = r.u64();
-    p.provenance = static_cast<Provenance>(r.u8());
-    p.freshness = static_cast<Freshness>(r.u8());
+    p.provenance = read_enum(r, Provenance::kUnknown);
+    p.freshness = read_enum(r, Freshness::kUnknown);
 }
 
 void write_retention(BinWriter& w, const RetentionPolicy& rp) {
@@ -399,14 +452,14 @@ void write_retention(BinWriter& w, const RetentionPolicy& rp) {
 void read_retention(BinReader& r, RetentionPolicy& rp) {
     rp.id = r.id<detail::RetentionPolicyIdTag>();
     rp.family_id = r.id<detail::CheckpointFamilyIdTag>();
-    rp.retention_class = static_cast<RetentionClass>(r.u8());
+    rp.retention_class = read_enum(r, RetentionClass::kGcEligible);
     rp.latest_n = r.u64();
     rp.ttl = std::chrono::seconds(static_cast<std::int64_t>(r.u64()));
     rp.protect_ancestry = r.boolean();
     rp.recomputable = r.boolean();
     rp.policy_protected = r.boolean();
     rp.generation = r.generation<detail::PolicyGenerationTag>();
-    rp.provenance = static_cast<Provenance>(r.u8());
+    rp.provenance = read_enum(r, Provenance::kUnknown);
 }
 
 }  // namespace
@@ -480,7 +533,9 @@ void CheckpointStore::save_state() {
     });
     body.u32(static_cast<std::uint32_t>(blobs.size()));
     for (const auto* b : blobs) {
-        write_blob(body, *b);
+        BlobDescriptor current = *b;
+        current.refcount = dedup_.refcount(b->digest);
+        write_blob(body, current);
     }
 
     // Replicas (sorted by id).
@@ -548,7 +603,11 @@ void CheckpointStore::save_state() {
     }
 
     // Frame.
-    const auto& body_bytes = body.data();
+    const auto body_bytes = body.data();
+    if (body_bytes.size() > kMaxBodyBytes) {
+        // load_state() would refuse it, and it would replace a state that loads.
+        throw_error(ErrorCode::kOverflow, "state is too large to be loaded again");
+    }
     BinWriter frame;
     std::array<std::uint8_t, 4> magic = {'C', 'P', 'S', 'T'};
     frame.bytes_fixed(ByteView(reinterpret_cast<const Byte*>(magic.data()), magic.size()));
@@ -594,55 +653,50 @@ void CheckpointStore::load_state() {
         throw_error(ErrorCode::kDigestMismatch, "state body digest mismatch");
     }
 
-    // Rebuild authoritative state.
-    std::lock_guard<std::mutex> lock(impl_->mutex_);
-    impl_->next_id_counter = 1000;
-    impl_->counters = AccountingSnapshot{};
-    impl_->families.clear();
-    impl_->checkpoints.clear();
-    impl_->blobs.clear();
-    impl_->replicas.clear();
-    impl_->placements.clear();
-    impl_->retention.clear();
-    impl_->gc = GcState{};
-
+    // Everything is read and checked before any of it replaces what the store
+    // holds: a refused state changes nothing.
+    Impl next;
+    DedupTable table;
     BinReader r(body);
-    coordinator_epoch_ = CoordinatorEpoch(r.u64());
+    const CoordinatorEpoch epoch(r.u64());
     // The persisted boot is the pre-restart incarnation's: recovery keeps this
     // process's own boot as the live authority.
     (void)r.id<detail::WorkerBootIdTag>();
-    impl_->next_id_counter = r.u64();
-    impl_->counters.integrity_failures = r.u64();
-    impl_->counters.stale_rejections = r.u64();
-    impl_->counters.duplicate_rejections = r.u64();
-    impl_->counters.worker_restarts = r.u64();
-    impl_->counters.reclaimed_blobs = r.u64();
-    impl_->counters.reclaimed_bytes = r.u64();
-    impl_->counters.restored_bytes = r.u64();
+    next.next_id_counter = r.u64();
+    next.counters.integrity_failures = r.u64();
+    next.counters.stale_rejections = r.u64();
+    next.counters.duplicate_rejections = r.u64();
+    next.counters.worker_restarts = r.u64();
+    next.counters.reclaimed_blobs = r.u64();
+    next.counters.reclaimed_bytes = r.u64();
+    next.counters.restored_bytes = r.u64();
 
-    const auto fam_count = decode_count(r.u32(), kMaxRecords);
+    const auto fam_count = read_count(r);
     for (std::size_t i = 0; i < fam_count; ++i) {
         Impl::FamilyRecord f;
         f.id = r.id<detail::CheckpointFamilyIdTag>();
         f.family_generation = r.generation<detail::CheckpointFamilyGenerationTag>();
-        const auto cc = decode_count(r.u32(), kMaxRecords);
+        const auto cc = read_count(r);
         f.checkpoint_ids.reserve(cc);
         for (std::size_t j = 0; j < cc; ++j) {
             f.checkpoint_ids.push_back(r.id<detail::CheckpointIdTag>());
         }
-        if (impl_->families.count(f.id)) {
+        if (next.families.count(f.id)) {
             throw_error(ErrorCode::kMalformed, "duplicate family id in state");
         }
-        impl_->families.emplace(f.id, f);
-        impl_->next_checkpoint_generation[f.id] = CheckpointGeneration(1);
+        next.families.emplace(f.id, f);
+        next.next_checkpoint_generation[f.id] = CheckpointGeneration(1);
+        if (next.next_family_id.value() <= f.id.value()) {
+            next.next_family_id = CheckpointFamilyId(f.id.value() + 1);
+        }
     }
 
-    const auto cp_count = decode_count(r.u32(), kMaxRecords);
+    const auto cp_count = read_count(r);
     for (std::size_t i = 0; i < cp_count; ++i) {
         Impl::CheckpointRecord rec;
         read_descriptor(r, rec.descriptor);
         read_manifest(r, rec.manifest);
-        const auto ccount = decode_count(r.u32(), kMaxRecords);
+        const auto ccount = read_count(r);
         rec.chunks.reserve(ccount);
         for (std::size_t j = 0; j < ccount; ++j) {
             ChunkDescriptor ch;
@@ -650,80 +704,103 @@ void CheckpointStore::load_state() {
             rec.chunks.push_back(ch);
         }
         read_replica_set(r, rec.replica_set);
-        rec.lifecycle = static_cast<CheckpointLifecycle>(r.u8());
-        rec.integrity = static_cast<IntegrityState>(r.u8());
-        rec.freshness = static_cast<Freshness>(r.u8());
-        if (impl_->checkpoints.count(rec.descriptor.id)) {
+        rec.lifecycle = read_enum(r, CheckpointLifecycle::kFailed);
+        rec.integrity = read_enum(r, IntegrityState::kMissing);
+        rec.freshness = read_enum(r, Freshness::kUnknown);
+        if (next.checkpoints.count(rec.descriptor.id)) {
             throw_error(ErrorCode::kMalformed, "duplicate checkpoint id in state");
         }
-        impl_->checkpoints.emplace(rec.descriptor.id, rec);
-        auto& ng = impl_->next_checkpoint_generation[rec.descriptor.family_id];
-        if (ng.precedes(rec.descriptor.generation)) {
-            ng = rec.descriptor.generation;
+        if (rec.manifest.checkpoint_id != rec.descriptor.id ||
+            !rec.manifest.checkpoint_generation.equal_to(rec.descriptor.generation)) {
+            throw_error(ErrorCode::kMalformed, "manifest of another checkpoint in state");
+        }
+        if (!crypto::equal(rec.manifest.semantic_digest, detail::manifest_semantic_digest(rec.manifest)) &&
+            !crypto::equal(rec.manifest.semantic_digest,
+                           detail::manifest_semantic_digest(rec.manifest, false))) {
+            throw_error(ErrorCode::kDigestMismatch, "manifest digest mismatch in state");
+        }
+        next.checkpoints.emplace(rec.descriptor.id, rec);
+    }
+
+    // Every checkpoint belongs to exactly one family, in the order of its
+    // generations. The next generation follows the highest one.
+    std::size_t listed = 0;
+    for (const auto& [fid, f] : next.families) {
+        CheckpointGeneration previous(0);
+        for (const auto cid : f.checkpoint_ids) {
+            const auto it = next.checkpoints.find(cid);
+            if (it == next.checkpoints.end() || it->second.descriptor.family_id != fid) {
+                throw_error(ErrorCode::kMalformed, "family lists a checkpoint that is not its own");
+            }
+            if (!it->second.descriptor.generation.follows(previous)) {
+                throw_error(ErrorCode::kMalformed, "checkpoint generation regression in state");
+            }
+            previous = it->second.descriptor.generation;
+            ++listed;
+        }
+        if (!f.checkpoint_ids.empty()) {
+            next.next_checkpoint_generation[fid] = previous.next();
         }
     }
-
-    // Advance each family's next generation past the highest loaded generation.
-    for (auto& [fam, ng] : impl_->next_checkpoint_generation) {
-        (void)fam;
-        ng = ng.next();
+    if (listed != next.checkpoints.size()) {
+        throw_error(ErrorCode::kMalformed, "checkpoint without a family in state");
     }
 
-    const auto blob_count = decode_count(r.u32(), kMaxRecords);
+    const auto blob_count = read_count(r);
     for (std::size_t i = 0; i < blob_count; ++i) {
         BlobDescriptor b;
         read_blob(r, b);
-        if (impl_->blobs.count(b.id)) {
+        if (next.blobs.count(b.id)) {
             throw_error(ErrorCode::kMalformed, "duplicate blob id in state");
         }
-        impl_->blobs.emplace(b.id, b);
+        next.blobs.emplace(b.id, b);
     }
 
-    const auto rep_count = decode_count(r.u32(), kMaxRecords);
+    const auto rep_count = read_count(r);
     for (std::size_t i = 0; i < rep_count; ++i) {
         ReplicaDescriptor rp;
         read_replica(r, rp);
-        if (impl_->replicas.count(rp.id)) {
+        if (next.replicas.count(rp.id)) {
             throw_error(ErrorCode::kMalformed, "duplicate replica id in state");
         }
-        impl_->replicas.emplace(rp.id, rp);
+        next.replicas.emplace(rp.id, rp);
     }
 
-    const auto pl_count = decode_count(r.u32(), kMaxRecords);
+    const auto pl_count = read_count(r);
     for (std::size_t i = 0; i < pl_count; ++i) {
         PlacementDescriptor p;
         read_placement(r, p);
-        if (impl_->placements.count(p.id)) {
+        if (next.placements.count(p.id)) {
             throw_error(ErrorCode::kMalformed, "duplicate placement id in state");
         }
-        impl_->placements.emplace(p.id, p);
+        next.placements.emplace(p.id, p);
     }
 
-    const auto ret_count = decode_count(r.u32(), kMaxRecords);
+    const auto ret_count = read_count(r);
     for (std::size_t i = 0; i < ret_count; ++i) {
         RetentionPolicy rp;
         read_retention(r, rp);
-        if (impl_->retention.count(rp.id)) {
+        if (next.retention.count(rp.id)) {
             throw_error(ErrorCode::kMalformed, "duplicate retention id in state");
         }
-        impl_->retention.emplace(rp.id, rp);
+        next.retention.emplace(rp.id, rp);
     }
 
-    impl_->gc.epoch = r.id<detail::GcEpochIdTag>();
-    impl_->gc.generation = r.generation<detail::GcGenerationTag>();
-    impl_->gc.phase = static_cast<GcPhase>(r.u8());
-    impl_->gc.marked_bytes = r.u64();
-    impl_->gc.reclaimed_bytes = r.u64();
+    next.gc.epoch = r.id<detail::GcEpochIdTag>();
+    next.gc.generation = r.generation<detail::GcGenerationTag>();
+    next.gc.phase = read_enum(r, GcPhase::kFailed);
+    next.gc.marked_bytes = r.u64();
+    next.gc.reclaimed_bytes = r.u64();
 
-    const auto dedup_count = decode_count(r.u32(), kMaxRecords);
+    const auto dedup_count = read_count(r);
     for (std::size_t i = 0; i < dedup_count; ++i) {
         const auto digest = r.sha256();
         const auto size = r.u64();
         const auto refc = r.u64();
-        const auto integrity = static_cast<IntegrityState>(r.u8());
+        const auto integrity = read_enum(r, IntegrityState::kMissing);
         const auto blob = r.id<detail::BlobIdTag>();
         const auto gen = r.generation<detail::BlobGenerationTag>();
-        if (dedup_.contains(digest)) {
+        if (table.contains(digest)) {
             throw_error(ErrorCode::kMalformed, "duplicate dedup entry in state");
         }
         DedupEntry e;
@@ -733,37 +810,55 @@ void CheckpointStore::load_state() {
         e.refcount = refc;
         e.integrity = integrity;
         e.generation = gen;
-        dedup_.insert_blob_entry_direct(e);
+        table.insert_blob_entry_direct(e);
     }
 
     if (r.remaining() != 0) {
         throw_error(ErrorCode::kMalformed, "state body trailing garbage");
     }
-    // Recompute derived accounting counters from the recovered records.
-    auto& acct = impl_->counters;
-    acct.family_count = static_cast<std::uint64_t>(impl_->families.size());
-    acct.checkpoint_count = static_cast<std::uint64_t>(impl_->checkpoints.size());
-    acct.manifest_count = acct.checkpoint_count;
-    acct.blob_count = static_cast<std::uint64_t>(impl_->blobs.size());
-    acct.replica_count = static_cast<std::uint64_t>(impl_->replicas.size());
-    acct.placement_count = static_cast<std::uint64_t>(impl_->placements.size());
-    acct.chunk_count = 0;
-    acct.logical_bytes = 0;
-    acct.committed_checkpoint_count = 0;
-    for (const auto& [cid, rec] : impl_->checkpoints) {
+    // References are what the checkpoints hold, not what was once counted.
+    std::map<crypto::Sha256Digest, std::uint64_t> held;
+    for (const auto& [cid, rec] : next.checkpoints) {
         (void)cid;
-        acct.chunk_count += rec.chunks.size();
-        acct.logical_bytes += rec.descriptor.logical_size;
-        if (rec.lifecycle == CheckpointLifecycle::kCommitted) {
-            ++acct.committed_checkpoint_count;
+        if (rec.lifecycle == CheckpointLifecycle::kDeleted) {
+            continue;
+        }
+        for (const auto& ch : rec.chunks) {
+            ++held[ch.digest];
         }
     }
-    acct.unique_physical_bytes = dedup_.unique_physical_bytes();
-    acct.deduplicated_bytes =
-        acct.logical_bytes >= acct.unique_physical_bytes
-            ? (acct.logical_bytes - acct.unique_physical_bytes)
-            : 0;
-    acct.blob_references = static_cast<std::uint64_t>(dedup_.size());
+    for (auto& [digest, entry] : table.snapshot()) {
+        const auto it = held.find(digest);
+        entry.refcount = it == held.end() ? 0 : it->second;
+        table.insert_blob_entry_direct(entry);
+    }
+    // A sweep planned before the restart is not carried out after it.
+    next.gc.phase = GcPhase::kIdle;
+    next.gc.freshness = Freshness::kStale;
+
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
+    coordinator_epoch_ = epoch;
+    dedup_ = std::move(table);
+    impl_->families = std::move(next.families);
+    impl_->checkpoints = std::move(next.checkpoints);
+    impl_->blobs = std::move(next.blobs);
+    impl_->replicas = std::move(next.replicas);
+    impl_->placements = std::move(next.placements);
+    impl_->retention = std::move(next.retention);
+    impl_->next_checkpoint_generation = std::move(next.next_checkpoint_generation);
+    impl_->next_family_id = next.next_family_id;
+    impl_->next_id_counter = next.next_id_counter;
+    impl_->gc = std::move(next.gc);
+    impl_->counters = next.counters;
+    impl_->restore_plans.clear();
+    impl_->restore_evidence.clear();
+    impl_->active_restores.clear();
+    impl_->reservations.clear();
+    for (auto& [bid, b] : impl_->blobs) {
+        (void)bid;
+        b.refcount = dedup_.refcount(b.digest);
+    }
+    recount_unlocked();
     // After load, live worker/process authority must be cleared; the
     // coordinator advances the epoch on recovery.
 }

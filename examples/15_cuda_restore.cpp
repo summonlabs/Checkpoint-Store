@@ -16,7 +16,7 @@ int main() {
     std::cout << "CPU reference restored " << rc.bytes.size() << " bytes, integrity="
               << to_string(rc.integrity) << "\n";
 #ifdef CHECKPOINTSTORE_ENABLE_CUDA_PROOF
-    std::cout << "CUDA proof is enabled (see test_cuda.cpp for the real H2D/kernel/D2H path).\n";
+    std::cout << "CUDA proof is enabled (see cuda/cuda_proof.cu for the real H2D/kernel/D2H path).\n";
 #else
     std::cout << "CUDA proof is a separate optional build (CHECKPOINTSTORE_ENABLE_CUDA_PROOF).\n";
 #endif
